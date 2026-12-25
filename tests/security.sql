@@ -1,0 +1,40 @@
+-- Local check: plain PostgreSQL with a minimal stand-in for Supabase auth.
+create role anon; create role authenticated;
+create schema auth; create table auth.users(id uuid primary key, email text, raw_user_meta_data jsonb);
+create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('test.uid',true),'')::uuid $$;
+grant usage on schema auth, public to anon, authenticated;
+alter default privileges in schema public grant all on tables to anon, authenticated;
+alter default privileges in schema public grant execute on functions to anon, authenticated;
+\i supabase/schema.sql
+insert into auth.users select ('00000000-0000-0000-0000-00000000000'||i)::uuid, 'u'||i, '{"role":"director"}' from generate_series(1,4) i;
+-- 1 director, 2 teacher, 3 student, 4 parent
+update profiles set role=case full_name when 'u1' then 'director' when 'u2' then 'teacher' when 'u4' then 'parent' else 'student' end;
+insert into groups(id,name,teacher_id) values('10000000-0000-0000-0000-000000000000','A','00000000-0000-0000-0000-000000000002');
+insert into group_students values('10000000-0000-0000-0000-000000000000','00000000-0000-0000-0000-000000000003');
+insert into products(id,name,price,stock) values('20000000-0000-0000-0000-000000000000','pen',10,1);
+create function expect_fail(q text) returns text language plpgsql as $$ begin execute q; return 'FAIL (allowed): '||q; exception when others then return 'PASS blocked: '||sqlerrm; end $$;
+set role authenticated;
+set test.uid='00000000-0000-0000-0000-000000000003';
+select expect_fail($$select add_xp(auth.uid(),999,'x')$$);
+select expect_fail($$select award_xp(auth.uid(),50)$$);
+select expect_fail($$update profiles set xp=999, role='director'$$);
+select expect_fail($$insert into orders(student_id,product_id,price) values(auth.uid(),'20000000-0000-0000-0000-000000000000',1)$$);
+select expect_fail($$select request_order('20000000-0000-0000-0000-000000000000')$$);
+set test.uid='00000000-0000-0000-0000-000000000002';
+select mark_attendance('10000000-0000-0000-0000-000000000000','00000000-0000-0000-0000-000000000003','present');
+select expect_fail($$select mark_attendance('10000000-0000-0000-0000-000000000000','00000000-0000-0000-0000-000000000003','present')$$);
+set test.uid='00000000-0000-0000-0000-000000000003';
+select request_order('20000000-0000-0000-0000-000000000000');
+select expect_fail($$select request_order('20000000-0000-0000-0000-000000000000')$$);
+select expect_fail($$select review_order((select id from orders),true)$$);
+set test.uid='00000000-0000-0000-0000-000000000004';
+select 'unlinked parent sees students', count(*) from profiles where id<>auth.uid();
+set test.uid='00000000-0000-0000-0000-000000000001';
+select review_order((select id from orders),true);
+select 'after approve', xp, (select stock from products) from profiles where full_name='u3';
+select expect_fail($$select review_order((select id from orders),true)$$);
+insert into products(name,price,stock) values('book',5,1);
+insert into groups(name) values('B');
+select 'director writes, audit rows', count(*) from audit_logs where actor_id=auth.uid();
+set role anon;
+select expect_fail($$select * from profiles$$);
